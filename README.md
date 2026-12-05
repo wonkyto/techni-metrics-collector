@@ -3,7 +3,9 @@
 This project collects metrics from a Telstra Technicolor gateway (DJA0231) including
 
 * wan/lan interface metrics
-* dsl status, including line rates, SnR, power, attenuation.
+* dsl status, including line rates, SnR, power, attenuation (only written while the line is in sync).
+
+The WAN interface is detected from the gateway's default route, so it works on VDSL (`ptm0`) and Ethernet WAN (e.g. NBN FTTP/HFC on `eth4`).
 
 This will only work on a gateway which has ssh enabled.
 
@@ -79,3 +81,5 @@ Here we define the following:
 
 * InfluxDb: Your InfluxDB endpoint and db
 * Gateway: The ip/hostname and user credentials of your gateway switch
+  * Optional `WanInterface`: force the WAN interface instead of auto-detecting it
+  * Optional `PollDsl`: set to `false` to skip DSL stats on a non-DSL connection

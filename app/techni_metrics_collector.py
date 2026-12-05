@@ -10,6 +10,7 @@ import time
 import yaml
 from apscheduler.schedulers.background import BackgroundScheduler
 from influxdb import InfluxDBClient
+from influxdb.exceptions import InfluxDBClientError, InfluxDBServerError
 
 default_config_file = "/config/config.yaml"
 
@@ -103,6 +104,31 @@ def load_yaml_file(yaml_file):
     return result
 
 
+def get_wan_interface(ssh, gateway):
+    """Work out which interface carries the WAN traffic.
+
+    Order of preference:
+      1. "WanInterface" in the Gateway config, if set
+      2. The interface holding the default route on the gateway
+      3. ptm0 (legacy VDSL default)
+
+    Returns interface name string
+    """
+    configured = gateway.get("WanInterface")
+    if configured:
+        return configured
+
+    result = run_cmd(ssh, "ip route show default")
+    if result:
+        for line in result:
+            m = re.search(r"\bdev (\S+)", line)
+            if m:
+                return m.group(1)
+
+    logger.warning("Could not determine WAN interface, falling back to ptm0")
+    return "ptm0"
+
+
 def parse_if_data(data, name):
     """Parse the output of ifconfig to get the interface counters
 
@@ -160,7 +186,7 @@ def parse_if_data(data, name):
 def parse_dsl_data(data):
     """Parse the output of xdslctl to get the dsl stats
 
-    Returns dict of data
+    Returns dict of data (empty if the line is not in sync)
     """
     dsl = {}
 
@@ -258,41 +284,64 @@ def prepare_dsl_data(dsl_data):
 
 
 def poll(influx_client, gateway):
-    """Poll the network device, send collected data to influxDB"""
+    """Poll the network device, send collected data to influxDB.
+
+    Never raises: any failure is logged so the scheduler and container keep running.
+    """
+    try:
+        _poll(influx_client, gateway)
+    except Exception:
+        logger.exception("Poll failed")
+
+
+def _poll(influx_client, gateway):
     logger.info("Polling {}@{}".format(gateway["User"], gateway["Host"]))
 
     ssh = connect_ssh(gateway["Host"], gateway["User"], gateway["Password"])
     if ssh is None:
         return
 
+    poll_dsl = gateway.get("PollDsl", True)
+
     try:
+        wan_if = get_wan_interface(ssh, gateway)
         lan_result = run_cmd(ssh, "ifconfig br-lan")
-        wan_result = run_cmd(ssh, "ifconfig ptm0")
-        dsl_result = run_cmd(ssh, "xdslctl info --stats")
+        wan_result = run_cmd(ssh, "ifconfig {}".format(wan_if))
+        dsl_result = run_cmd(ssh, "xdslctl info --stats") if poll_dsl else None
     finally:
         ssh.close()
 
     metrics = []
-    if lan_result is not None:
-        if_data = parse_if_data(lan_result, "lan")
-        if_metrics = prepare_if_data(if_data)
-        metrics.append(if_metrics)
+    # run_cmd returns [] (not None) when the interface doesn't exist,
+    # so require some output before building a point.
+    if lan_result:
+        metrics.append(prepare_if_data(parse_if_data(lan_result, "lan")))
 
-    if wan_result is not None:
-        if_data = parse_if_data(wan_result, "wan")
-        if_metrics = prepare_if_data(if_data)
-        metrics.append(if_metrics)
+    if wan_result:
+        metrics.append(prepare_if_data(parse_if_data(wan_result, "wan")))
+    else:
+        logger.warning("No data for WAN interface {}".format(wan_if))
 
-    if dsl_result is not None:
+    if dsl_result:
         dsl_data = parse_dsl_data(dsl_result)
-        dsl_metrics = prepare_dsl_data(dsl_data)
-        metrics.append(dsl_metrics)
+        if dsl_data:
+            metrics.append(prepare_dsl_data(dsl_data))
+        else:
+            logger.info("DSL not in sync, skipping dsl metrics")
 
-    if metrics:
+    # InfluxDB rejects points with no fields; drop any that slipped through.
+    metrics = [m for m in metrics if m.get("fields")]
+    if not metrics:
+        logger.warning("No metrics collected")
+        return
+
+    try:
         if influx_client.write_points(metrics):
             logger.info("Sending metrics to influxdb: successful")
         else:
             logger.info("Sending metrics to influxdb: failed")
+    except (InfluxDBClientError, InfluxDBServerError) as e:
+        logger.error("Sending metrics to influxdb failed: {}".format(e))
 
 
 def main():
@@ -310,7 +359,9 @@ def main():
             influx_client.ping()
             break
         except Exception:
-            logger.info("InfluxDB not ready (attempt %d), retrying in %ds…", attempt, delay)
+            logger.info(
+                "InfluxDB not ready (attempt %d), retrying in %ds…", attempt, delay
+            )
             time.sleep(delay)
     influx_client.create_database(config["InfluxDb"]["Database"])
     influx_client.switch_database(config["InfluxDb"]["Database"])

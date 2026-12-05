@@ -226,11 +226,123 @@ def test_poll_writes_metrics_on_success():
 
 
 def test_poll_ssh_closed_on_command_failure():
-    """SSH connection is closed even if a command raises an exception."""
+    """SSH is closed and poll does not raise if a command raises an exception."""
     mock_influx = MagicMock()
     mock_ssh = MagicMock()
     with patch.object(tmc, "connect_ssh", return_value=mock_ssh):
         with patch.object(tmc, "run_cmd", side_effect=Exception("unexpected")):
-            with pytest.raises(Exception):
-                tmc.poll(mock_influx, GATEWAY)
+            tmc.poll(mock_influx, GATEWAY)
     mock_ssh.close.assert_called_once()
+    mock_influx.write_points.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# get_wan_interface
+# ---------------------------------------------------------------------------
+
+def test_get_wan_interface_from_config():
+    gateway = dict(GATEWAY, WanInterface="eth4")
+    with patch.object(tmc, "run_cmd") as mock_run:
+        assert tmc.get_wan_interface(MagicMock(), gateway) == "eth4"
+    mock_run.assert_not_called()
+
+
+def test_get_wan_interface_from_default_route():
+    route = ["default via 157.211.140.1 dev eth4 proto static src 157.211.142.73\n"]
+    with patch.object(tmc, "run_cmd", return_value=route):
+        assert tmc.get_wan_interface(MagicMock(), GATEWAY) == "eth4"
+
+
+@pytest.mark.parametrize("result", [None, [], ["no route here\n"]])
+def test_get_wan_interface_fallback(result):
+    with patch.object(tmc, "run_cmd", return_value=result):
+        assert tmc.get_wan_interface(MagicMock(), GATEWAY) == "ptm0"
+
+
+# ---------------------------------------------------------------------------
+# poll: missing interfaces / DSL not in sync / InfluxDB errors
+# ---------------------------------------------------------------------------
+
+IFCONFIG_ETH4 = [
+    "eth4      Link encap:Ethernet  HWaddr A4:91:B1:64:21:72\n",
+    "          inet addr:157.211.142.73  Bcast:157.211.143.255  Mask:255.255.252.0\n",
+    "          UP BROADCAST RUNNING MULTICAST  MTU:1500  Metric:1\n",
+    "          RX packets:100 errors:0 dropped:0 overruns:0 frame:0\n",
+    "          TX packets:200 errors:0 dropped:0 overruns:0 carrier:0\n",
+    "          RX bytes:20452694469 (19.0 GiB)  TX bytes:3078104917 (2.8 GiB)\n",
+]
+
+XDSL_IDLE = [
+    "xdslctl: ADSL driver and PHY status\n",
+    "Status: Idle\n",
+    "Last Retrain Reason:\t0\n",
+]
+
+
+def _fake_run_cmd(outputs):
+    def run(ssh, command):
+        return outputs.get(command, [])
+    return run
+
+
+def _written_points(mock_influx):
+    mock_influx.write_points.assert_called_once()
+    return mock_influx.write_points.call_args[0][0]
+
+
+def test_poll_dsl_idle_skips_dsl_measurement():
+    """No ptm0 and DSL idle (e.g. NBN on eth4): no empty dsl point is written."""
+    mock_influx = MagicMock()
+    outputs = {
+        "ip route show default": ["default via 157.211.140.1 dev eth4\n"],
+        "ifconfig br-lan": IFCONFIG_ETH4,
+        "ifconfig eth4": IFCONFIG_ETH4,
+        "xdslctl info --stats": XDSL_IDLE,
+    }
+    with patch.object(tmc, "connect_ssh", return_value=MagicMock()):
+        with patch.object(tmc, "run_cmd", side_effect=_fake_run_cmd(outputs)):
+            tmc.poll(mock_influx, GATEWAY)
+    points = _written_points(mock_influx)
+    assert [p["measurement"] for p in points] == ["interface", "interface"]
+    wan = points[1]
+    assert wan["tags"]["name"] == "wan"
+    assert wan["tags"]["ifName"] == "eth4"
+    assert wan["fields"]["IfInOctets"] == 20452694469
+
+
+def test_poll_missing_wan_interface_is_skipped():
+    """An interface that doesn't exist returns no output and is not written."""
+    mock_influx = MagicMock()
+    outputs = {"ifconfig br-lan": IFCONFIG_ETH4}  # ptm0 / xdslctl return []
+    with patch.object(tmc, "connect_ssh", return_value=MagicMock()):
+        with patch.object(tmc, "run_cmd", side_effect=_fake_run_cmd(outputs)):
+            tmc.poll(mock_influx, GATEWAY)
+    points = _written_points(mock_influx)
+    assert len(points) == 1
+    assert points[0]["tags"]["name"] == "lan"
+
+
+def test_poll_dsl_disabled_in_config():
+    mock_influx = MagicMock()
+    gateway = dict(GATEWAY, PollDsl=False, WanInterface="eth4")
+    calls = []
+
+    def run(ssh, command):
+        calls.append(command)
+        return IFCONFIG_ETH4
+
+    with patch.object(tmc, "connect_ssh", return_value=MagicMock()):
+        with patch.object(tmc, "run_cmd", side_effect=run):
+            tmc.poll(mock_influx, gateway)
+    assert "xdslctl info --stats" not in calls
+    assert calls == ["ifconfig br-lan", "ifconfig eth4"]
+
+
+def test_poll_influx_write_error_does_not_raise():
+    mock_influx = MagicMock()
+    mock_influx.write_points.side_effect = tmc.InfluxDBClientError("bad", 400)
+    outputs = {"ifconfig br-lan": IFCONFIG_ETH4}
+    with patch.object(tmc, "connect_ssh", return_value=MagicMock()):
+        with patch.object(tmc, "run_cmd", side_effect=_fake_run_cmd(outputs)):
+            tmc.poll(mock_influx, GATEWAY)  # must not raise
+    mock_influx.write_points.assert_called_once()

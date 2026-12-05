@@ -7,3 +7,7 @@ Gateway:
   'Host': '192.168.0.1'
   'User': 'root'
   'Password': 'yourrootpassword'
+  # Optional: force WAN interface (default: auto-detect from default route)
+  # 'WanInterface': 'eth4'
+  # Optional: skip DSL stats when not on DSL (default: true)
+  # 'PollDsl': false
